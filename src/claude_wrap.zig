@@ -4,7 +4,7 @@
 
 //! A pty proxy that lets Claude Code paste images over SSH.
 //!
-//!     [kitty or ghostty] <--tty--> [claude-wrap] <--pty--> [real claude]
+//!     [kitty/ghostty/harrier] <--tty--> [claude-wrap] <--pty--> [real claude]
 //!
 //! ghostty's OSC 5522 is per-paste authenticated: when the user pastes, the
 //! terminal hands the foreground application a single-use password and gives
@@ -103,7 +103,7 @@ pub fn main(init: std.process.Init) !u8 {
         log.print("exec failed: {t}", .{e});
         return 127;
     }
-    log.print("terminal: ghostty={} kitty={}", .{ ccssh.isGhostty(env), ccssh.isKitty(env) });
+    log.print("terminal: ghostty={} kitty={} harrier={}", .{ ccssh.isGhostty(env), ccssh.isKitty(env), ccssh.isHarrier(env) });
 
     // Only now, having committed to bridging, does the stub go on the PATH
     // `claude` searches.

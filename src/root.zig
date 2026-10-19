@@ -497,10 +497,20 @@ pub fn isKitty(env: *const std.process.Environ.Map) bool {
     return false;
 }
 
-/// Only kitty and ghostty implement OSC 5522. On anything else the wrapper
-/// gets out of the way entirely rather than adding a pty for no reason.
+/// harrier speaks kitty's flavor of the protocol, without ghostty's
+/// password. `TERM` is checked as well as `TERM_PROGRAM` because ssh forwards
+/// only the first.
+pub fn isHarrier(env: *const std.process.Environ.Map) bool {
+    if (env.get("TERM_PROGRAM")) |v| if (std.ascii.findIgnoreCase(v, "harrier") != null) return true;
+    if (env.get("TERM")) |v| if (std.ascii.findIgnoreCase(v, "harrier") != null) return true;
+    return false;
+}
+
+/// Only kitty, ghostty and harrier implement OSC 5522. On anything else the
+/// wrapper gets out of the way entirely rather than adding a pty for no
+/// reason.
 pub fn isSupportedTerminal(env: *const std.process.Environ.Map) bool {
-    return isGhostty(env) or isKitty(env);
+    return isGhostty(env) or isKitty(env) or isHarrier(env);
 }
 
 // ------------------------------------------------------- shim discovery
@@ -877,6 +887,16 @@ test "terminal sniffing" {
     try env.put("TERM", "xterm-kitty");
     try std.testing.expect(isKitty(&env));
     try std.testing.expect(!isGhostty(&env));
+
+    try env.put("TERM", "harrier");
+    try std.testing.expect(isHarrier(&env));
+    try std.testing.expect(!isKitty(&env));
+    try std.testing.expect(isSupportedTerminal(&env));
+
+    _ = env.swapRemove("TERM");
+    try env.put("TERM_PROGRAM", "harrier");
+    try std.testing.expect(isHarrier(&env));
+    try std.testing.expect(isSupportedTerminal(&env));
 }
 
 test "reference every declaration so lazy analysis cannot hide a broken one" {

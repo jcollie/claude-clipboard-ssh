@@ -7,9 +7,9 @@ SPDX-License-Identifier: MIT
 # claude-clipboard-ssh
 
 Image paste over SSH for Claude Code, by speaking
-[OSC 5522](https://sw.kovidgoyal.net/kitty/clipboard/) to kitty or ghostty on
-the user's local machine — and drag and drop, by speaking kitty's
-[drag-and-drop protocol](https://sw.kovidgoyal.net/kitty/dnd-protocol/)
+[OSC 5522](https://sw.kovidgoyal.net/kitty/clipboard/) to kitty, ghostty or
+[harrier](https://git.jcollie.dev/jeff/harrier) on the user's local machine —
+and drag and drop, by speaking kitty's [drag-and-drop protocol](https://sw.kovidgoyal.net/kitty/dnd-protocol/)
 (OSC 72). No patches to Claude Code itself.
 
 This is a Zig port of [mindfulmonk/claude-clipboard-ssh][upstream], which
@@ -32,7 +32,7 @@ Two programs work around it:
 
 - **`claude-wrap`** — a pty proxy around `claude`. It enables `CSI ? 5522 h`
   on the outer terminal, intercepts the OSC 5522 paste-event packets that
-  ghostty and kitty send, fetches the clipboard data, writes it to a cache
+  ghostty, kitty and harrier send, fetches the clipboard data, writes it to a cache
   directory, and then sends Ctrl+V to the inner `claude` so its normal
   clipboard flow fires.
 - **`xclip`, `wl-paste`, `wl-copy`** — drop-in stubs that serve from that
@@ -192,7 +192,7 @@ trip past ghostty's five-second password lifetime.
 
 ## Usage
 
-SSH into the remote box from kitty or ghostty, then:
+SSH into the remote box from kitty, ghostty or harrier, then:
 
 ```sh
 claude-wrap
@@ -269,7 +269,7 @@ you already have muscle memory for is the one that works.
 ## Architecture
 
 ```
-[kitty OR ghostty]  <--tty-->  [claude-wrap]  <--pty-->  [real claude]
+[kitty/ghostty/harrier] <--tty-->  [claude-wrap]  <--pty-->  [real claude]
                                    | writes bytes
                                    v
                           $XDG_RUNTIME_DIR/xclip-shim-<uid>/
