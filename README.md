@@ -291,8 +291,12 @@ Ctrl+V, not a synthesised bracketed paste, is what makes Claude Code go and
 read the clipboard; bracketed paste is treated as ordinary text input.
 
 A drop works the other way round, because there a bracketed paste of a path
-*is* what Claude Code expects. The wrapper sends `OSC 72 ; t=a:x=1` with its
-machine id at startup. When a drop arrives, it asks for `text/uri-list`. If
+*is* what Claude Code expects. At startup the wrapper registers for drops
+with `OSC 72 ; t=a`, then declares its machine id with `OSC 72 ; t=a:x=1`.
+The order matters: registering forgets any id declared before it, and a
+declaration without a registration accepts nothing, leaving the terminal to
+paste the drop's local paths itself. When a drop arrives, the wrapper asks
+for `text/uri-list`. If
 the terminal marks the list remote (`X=1`), the wrapper requests each entry,
 then each entry of each directory, one at a time and breadth first, writing
 them out as they stream in. Once the transfer is over it pastes the paths.

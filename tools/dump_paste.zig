@@ -41,7 +41,7 @@ pub fn main(init: std.process.Init) !u8 {
     defer accept.deinit(gpa);
     const id = try ccssh.dnd.localMachineId(io, gpa);
     defer gpa.free(id);
-    try ccssh.dnd.appendCommand(gpa, &accept, "t=a:x=1", id);
+    try ccssh.dnd.appendAccept(gpa, &accept, id);
     tty.write(accept.items);
     defer tty.write("\x1b]72;t=A\x1b\\");
 

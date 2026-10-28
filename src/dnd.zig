@@ -3,9 +3,9 @@
 
 //! The kitty drag-and-drop protocol, OSC 72: the parts a drop target needs.
 //!
-//! A program that declares its machine id with `t=a:x=1` and turns out to be
-//! on another machine than the terminal -- which is to say, over SSH -- can
-//! ask for the *contents* of the files dropped on it, not just their paths.
+//! A program that registers for drops, declares its machine id with
+//! `t=a:x=1`, and turns out to be on another machine than the terminal --
+//! which is to say, over SSH -- can ask for the *contents* of the files dropped on it, not just their paths.
 //! This file is the pure half of that: parsing packets and the text formats
 //! they carry, naming things safely, and spelling a path for a paste. The
 //! conversation itself is in `drop.zig`.
@@ -73,6 +73,21 @@ pub fn appendCommandFmt(
 ) !void {
     var buf: [128]u8 = undefined;
     try appendCommand(gpa, out, try std.fmt.bufPrint(&buf, fmt, args), payload);
+}
+
+/// Append what asks the terminal for drops, from a program on the machine
+/// `machine_id` names.
+///
+/// That is two packets, not one. A bare `t=a` registers for drops; `t=a:x=1`
+/// only declares the machine id, and does nothing for a program that has
+/// not registered. Registering also forgets any id declared earlier, so the
+/// declaration has to come second. Sent alone, the declaration leaves the
+/// program unregistered, and the terminal pastes a drop's local paths itself
+/// as if nothing were listening -- which over SSH name files on the wrong
+/// machine.
+pub fn appendAccept(gpa: Allocator, out: *std.ArrayList(u8), machine_id: []const u8) !void {
+    try appendCommand(gpa, out, "t=a", null);
+    try appendCommand(gpa, out, "t=a:x=1", machine_id);
 }
 
 // ----------------------------------------------------------- text/uri-list
@@ -324,6 +339,14 @@ test "appendCommand writes a complete escape code" {
         "\x1b]72;t=A\x1b\\\x1b]72;t=r:x=1:y=2\x1b\\\x1b]72;t=a:x=1;1:abc\x1b\\",
         out.items,
     );
+}
+
+test "appendAccept registers, then declares the machine id" {
+    const gpa = testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    try appendAccept(gpa, &out, "1:abc");
+    try testing.expectEqualStrings("\x1b]72;t=a\x1b\\\x1b]72;t=a:x=1;1:abc\x1b\\", out.items);
 }
 
 test "UriList splits the way the terminal counts" {

@@ -196,7 +196,7 @@ fn acceptDrops(io: Io, gpa: Allocator, log: *const ccssh.Logger) void {
     defer gpa.free(id);
     var seq: std.ArrayList(u8) = .empty;
     defer seq.deinit(gpa);
-    ccssh.dnd.appendCommand(gpa, &seq, "t=a:x=1", id) catch return;
+    ccssh.dnd.appendAccept(gpa, &seq, id) catch return;
     ccssh.writeAllFd(posix.STDOUT_FILENO, seq.items) catch {};
     log.print("accepting drops; machine id {s}", .{id});
 }
