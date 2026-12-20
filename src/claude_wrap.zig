@@ -118,8 +118,17 @@ pub fn main(init: std.process.Init) !u8 {
     // to intercept: a report has to be written to the terminal between two of
     // Claude's writes, not into the middle of one, and only something that
     // owns the terminal's input side can arrange that.
-    const bridging = ccssh.isSupportedTerminal(env) and !disabled(env);
-    const token = if (disabled(env)) null else try resumeToken(arena, env);
+    //
+    // All of it needs a terminal on both ends, and the proxy without one is
+    // worse than nothing: `claude --version < /dev/null` met end of file on
+    // stdin at once, the proxy took that for the terminal hanging up, and the
+    // version was never printed -- only the escape sequences that turn the
+    // bridge on and off, into a pipe that had no use for them. So `-p` into a
+    // pipe, a script, anything not attached to a terminal, gets `claude` as
+    // it is.
+    const on_terminal = hasTerminal();
+    const bridging = on_terminal and ccssh.isSupportedTerminal(env) and !disabled(env);
+    const token = if (!on_terminal or disabled(env)) null else try resumeToken(arena, env);
     if (!bridging and token == null) {
         log.print("not bridging; exec'ing claude directly", .{});
         const slice_argv = try arena.alloc([]const u8, argv_vec.len);
@@ -266,6 +275,13 @@ fn stopAcceptingDrops(gpa: Allocator) void {
     ccssh.writeAllFd(posix.STDOUT_FILENO, seq.items) catch {};
 }
 
+/// Whether stdin and stdout are both a terminal: the window-size ioctl
+/// succeeds only on one, which makes it `isatty` without the C library.
+fn hasTerminal() bool {
+    return pty.getWinsize(posix.STDIN_FILENO) != null and
+        pty.getWinsize(posix.STDOUT_FILENO) != null;
+}
+
 /// An escape hatch, for when the bridge is the thing in the way.
 fn disabled(env: *const std.process.Environ.Map) bool {
     const v = env.get("CLAUDE_WRAP_DISABLE") orelse return false;
@@ -295,16 +311,11 @@ fn reap(pid: posix.pid_t) Exit {
 
 // ------------------------------------------------------------ OSC 7577
 
-/// The token, if the terminal offered OSC 7577 and there is a terminal on
-/// both ends to report to. A token the spec would not allow a terminal to
-/// issue is treated as none, and left where it was.
+/// The token, if the terminal offered OSC 7577. A token the spec would not
+/// allow a terminal to issue is treated as none, and left where it was.
 fn resumeToken(arena: Allocator, env: *const std.process.Environ.Map) !?[]const u8 {
     const t = env.get(program_resume.token_env) orelse return null;
     if (!program_resume.validToken(t)) return null;
-    // `claude -p` into a pipe, or `claude --version`: nothing to resume, and
-    // no business turning a plain exec into a proxy.
-    if (pty.getWinsize(posix.STDIN_FILENO) == null) return null;
-    if (pty.getWinsize(posix.STDOUT_FILENO) == null) return null;
     return try arena.dupe(u8, t);
 }
 

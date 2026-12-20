@@ -205,8 +205,9 @@ claude-wrap
 ```
 
 It passes every argument through to `claude`. On a terminal that implements
-neither OSC 5522 nor OSC 7577 it `exec`s `claude` directly and adds no pty and
-no overhead, so it is safe to alias:
+neither OSC 5522 nor OSC 7577, or with no terminal at all — `claude -p` into
+a pipe, `claude --version` from a script — it `exec`s `claude` directly and
+adds no pty and no overhead, so it is safe to alias:
 
 ```sh
 alias claude=claude-wrap
@@ -415,8 +416,8 @@ nix develop -c zon2nix --17 --nix=build.zig.zon.nix build.zig.zon
     pastes the local paths unchanged.
   - A terminal without OSC 72 ignores the wrapper's request for drops, and
     drops behave as they always did.
-- Resuming needs OSC 7577, which so far only Rex, the terminal that defines
-  it, implements.
+- Resuming needs OSC 7577: harrier 0.27.0 and later, and Rex, the terminal
+  that defines it.
 - Any other terminal: falls back to `exec`ing `claude`.
 
 **The wrapper engages whenever the terminal speaks OSC 5522**, local or
