@@ -35,6 +35,10 @@ pub const dnd = @import("dnd.zig");
 /// What `claude-wrap` does with a drop: fetch it, mirror it, paste it.
 pub const drop = @import("drop.zig");
 
+/// The Program Resume Protocol (OSC 7577): telling the terminal how to bring
+/// a session back after it restarts.
+pub const program_resume = @import("resume.zig");
+
 /// How long a cache directory written by the wrapper stays valid. The stub
 /// refuses to serve anything older, so a paste that happened minutes ago
 /// cannot be handed to `claude` as though it were the current clipboard.

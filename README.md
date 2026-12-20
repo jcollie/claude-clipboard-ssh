@@ -10,7 +10,10 @@ Image paste over SSH for Claude Code, by speaking
 [OSC 5522](https://sw.kovidgoyal.net/kitty/clipboard/) to kitty, ghostty or
 [harrier](https://git.jcollie.dev/jeff/harrier) on the user's local machine —
 and drag and drop, by speaking kitty's [drag-and-drop protocol](https://sw.kovidgoyal.net/kitty/dnd-protocol/)
-(OSC 72). No patches to Claude Code itself.
+(OSC 72). It also tells a terminal that restores its windows how to resume the
+conversation in them, through the
+[Program Resume Protocol](https://www.superlogical.com/rex/docs/build/program-resume)
+(OSC 7577). No patches to Claude Code itself.
 
 This is a Zig port of [mindfulmonk/claude-clipboard-ssh][upstream], which
 worked out the protocol and the architecture; see [`BLOG.md`](BLOG.md) for
@@ -97,7 +100,9 @@ home-manager switch at once; an exported store path would be held by the
 login session, and by everything the systemd user manager starts, until the
 next logout. `claude` is also aliased to
 `claude-wrap` in every enabled shell, which is safe as a blanket alias
-because the wrapper `exec`s straight through on a terminal without OSC 5522.
+because the wrapper `exec`s straight through on a terminal with neither OSC
+5522 nor OSC 7577. And the module registers the `SessionStart` hook that
+[resuming](#resuming-after-a-terminal-restart) needs.
 
 | Option | Default | |
 | --- | --- | --- |
@@ -107,6 +112,7 @@ because the wrapper `exec`s straight through on a terminal without OSC 5522.
 | `claudeBin` | from the above | The `claude` to run, baked into the installed wrapper. `null` lets the wrapper search. |
 | `installAsClaude` | `false` | Install the wrapper *as* `claude`; see below. |
 | `aliasClaude` | `!installAsClaude` | Alias `claude` to `claude-wrap` in bash, zsh and fish. |
+| `resumeHook` | `true` | Register `claude-wrap --session-start-hook` as a `SessionStart` hook in `programs.claude-code.settings`, for [OSC 7577](#resuming-after-a-terminal-restart). |
 | `kittyClipboardControl` | `false` | Set kitty's `clipboard_control` to allow reads without a prompt. Only meaningful on the machine you sit at. |
 
 #### Keeping the unwrapped `claude` off the PATH
@@ -198,9 +204,9 @@ SSH into the remote box from kitty, ghostty or harrier, then:
 claude-wrap
 ```
 
-It passes every argument through to `claude`. On a terminal that does not
-implement OSC 5522 it `exec`s `claude` directly and adds no pty and no
-overhead, so it is safe to alias:
+It passes every argument through to `claude`. On a terminal that implements
+neither OSC 5522 nor OSC 7577 it `exec`s `claude` directly and adds no pty and
+no overhead, so it is safe to alias:
 
 ```sh
 alias claude=claude-wrap
@@ -234,6 +240,47 @@ from elsewhere. If it cannot be read, the wrapper says "unknown", which the
 terminal treats as a different machine. A drop then still works, just by
 copying.
 
+### Resuming after a terminal restart
+
+A terminal that implements the
+[Program Resume Protocol](https://www.superlogical.com/rex/docs/build/program-resume)
+(OSC 7577) can restore not only its windows after a restart but what was
+running in them. `claude-wrap` tells it how: `claude --resume <session id>`,
+in the directory `claude` was started in. When the session id changes — after
+`/clear`, or `/resume` of another conversation — the wrapper reports the new
+one. When you end `claude` yourself, it withdraws the report; when the window
+is closed or the terminal quits, it does not, which is the case the report is
+for.
+
+Only Claude Code knows the session id, so a `SessionStart` hook passes it to
+the wrapper. The home-manager module registers it (`resumeHook`). Otherwise
+add it to `~/.claude/settings.json` yourself:
+
+```json
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          { "type": "command", "command": "claude-wrap --session-start-hook" }
+        ]
+      }
+    ]
+  }
+}
+```
+
+The hook prints nothing and does nothing unless a wrapper started the
+session, so it is safe to install on every machine.
+
+The terminal advertises the protocol by putting a token in `OSC7577_TOKEN`,
+and reports are signed with it. The wrapper takes the token out of the
+environment before starting `claude`, so neither Claude Code nor anything it
+runs can register a command. A terminal can offer OSC 7577 without OSC 5522
+or OSC 72; the wrapper then runs its proxy with those turned off, because
+something that owns the terminal still has to fit each report in between
+Claude's own writes.
+
 ### Which key pastes
 
 With `claude-wrap` running, both work: the terminal's own paste shortcut
@@ -262,7 +309,9 @@ you already have muscle memory for is the one that works.
 | --- | --- |
 | `CLAUDE_WRAP_CLAUDE_BIN` | Use this `claude` instead of searching for one. The home-manager module sets it in the installed wrapper, overriding any inherited value; set `claudeBin` there instead. |
 | `CLAUDE_CLIPBOARD_SHIM_DIR` | Use this directory for the `xclip` stub. |
-| `CLAUDE_WRAP_DISABLE` | Do not bridge; `exec` `claude` unchanged. |
+| `CLAUDE_WRAP_DISABLE` | Do not bridge or report for resuming; `exec` `claude` unchanged. |
+| `OSC7577_TOKEN` | Set by a terminal with the Program Resume Protocol. Its presence turns resume reports on; it is removed before `claude` starts. |
+| `CLAUDE_WRAP_RESUME_FIFO` | Set by the wrapper for the `SessionStart` hook: where to send the session id. |
 | `XDG_RUNTIME_DIR` | Where the clipboard cache and dropped files live (resolved via known-folders). |
 | `XDG_STATE_HOME` | Where `claude-wrap.log` and `xclip-shim.log` are appended. |
 
@@ -302,6 +351,17 @@ then each entry of each directory, one at a time and breadth first, writing
 them out as they stream in. Once the transfer is over it pastes the paths.
 An entry that fails costs only itself, and a transfer that goes quiet for
 five seconds is cut off, keeping whatever has already arrived.
+
+For OSC 7577 the wrapper makes a FIFO at
+`$XDG_RUNTIME_DIR/claude-wrap-resume-<uid>/<pid>` and names it in the
+environment it gives `claude`. The `SessionStart` hook — the same binary, run
+as `claude-wrap --session-start-hook` — writes its parent's pid and the
+session id there. Claude Code runs hooks as its own direct children, so a
+pid that is not the `claude` the wrapper started means the hook belongs to
+some other `claude`, one launched from inside this session, and the wrapper
+ignores it. A report waits until Claude has written nothing for 30 ms, or two
+seconds at most, so that it does not land in the middle of an escape sequence
+Claude is partway through sending.
 
 ## Development
 
@@ -355,6 +415,8 @@ nix develop -c zon2nix --17 --nix=build.zig.zon.nix build.zig.zon
     pastes the local paths unchanged.
   - A terminal without OSC 72 ignores the wrapper's request for drops, and
     drops behave as they always did.
+- Resuming needs OSC 7577, which so far only Rex, the terminal that defines
+  it, implements.
 - Any other terminal: falls back to `exec`ing `claude`.
 
 **The wrapper engages whenever the terminal speaks OSC 5522**, local or
@@ -389,6 +451,17 @@ served, by the clipboard that was there all along.
 - **Dropped files are copied in full before anything is pasted**, through the
   terminal and over SSH as base64. A large drop takes a correspondingly long
   time.
+- **Resuming does not reach across SSH.** The terminal's token is not
+  forwarded, by design, so only a `claude` running on the terminal's own
+  machine can report itself.
+- **A resumed session is started as `claude`, looked up on the `PATH`.** The
+  terminal runs the command without the shell's aliases, so with
+  `aliasClaude` it starts the unwrapped `claude`, which resumes the
+  conversation but neither bridges nor reports again. `installAsClaude`, which
+  puts the wrapper on the `PATH` under that name, avoids this.
+- **The flags `claude` was started with are not part of the resume
+  command.** `--model`, `--permission-mode` and the like fall back to their
+  defaults on resume.
 
 ## Where this lives
 
@@ -446,8 +519,10 @@ Copyright © 2026 mindfulmonk and Jeffrey C. Ollie.
 - mindfulmonk. *claude-clipboard-ssh*. GitHub, 23 May 2026.
   <https://github.com/mindfulmonk/claude-clipboard-ssh>. The Python original
   this project is a port of.
+- Superlogical. *Program Resume Protocol (OSC 7577)*. Rex documentation,
+  revision 0.6, 1 December 2026.
+  <https://www.superlogical.com/rex/docs/build/program-resume>. The report
+  format, its signature, and when a report is withdrawn.
 - ziglibs. *known-folders: access to well-known folders across several
   operating systems*. GitHub.
   <https://github.com/ziglibs/known-folders>.
-
-These are held in the Zotero collection `claude-clipboard-ssh`.

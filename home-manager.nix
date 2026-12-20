@@ -4,8 +4,9 @@
 # A home-manager module for claude-clipboard-ssh.
 #
 # It installs the two programs and, when `programs.claude-code` is managing
-# Claude Code, tells `claude-wrap` exactly which `claude` to run. That is the
-# whole point of the integration: left to itself the wrapper has to guess,
+# Claude Code, tells `claude-wrap` exactly which `claude` to run and
+# registers the `SessionStart` hook that feeds OSC 7577 its session id. The
+# first is the main point of the integration: left to itself the wrapper has to guess,
 # searching ~/.local/share/claude/versions and then the PATH, and a store
 # path from `programs.claude-code.finalPackage` is not a guess.
 
@@ -156,6 +157,24 @@ in
       '';
     };
 
+    resumeHook = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = ''
+        Register {command}`claude-wrap --session-start-hook` as a
+        `SessionStart` hook in {option}`programs.claude-code.settings`.
+
+        It is how the wrapper learns the session id it reports to a terminal
+        that speaks the Program Resume Protocol (OSC 7577), so that the
+        terminal can run `claude --resume <id>` when it restores the window.
+        The hook prints nothing and does nothing unless a wrapper started the
+        session, so it is harmless on a machine or terminal where none of
+        that applies.
+
+        Only takes effect when {option}`programs.claude-code` is enabled.
+      '';
+    };
+
     kittyClipboardControl = lib.mkOption {
       type = lib.types.bool;
       default = false;
@@ -217,6 +236,19 @@ in
       programs.bash.shellAliases.claude = "claude-wrap";
       programs.zsh.shellAliases.claude = "claude-wrap";
       programs.fish.shellAliases.claude = "claude-wrap";
+    })
+
+    (lib.mkIf (cfg.resumeHook && claudeCode.enable) {
+      programs.claude-code.settings.hooks.SessionStart = [
+        {
+          hooks = [
+            {
+              type = "command";
+              command = "${cfg.package}/bin/claude-wrap --session-start-hook";
+            }
+          ];
+        }
+      ];
     })
 
     (lib.mkIf cfg.kittyClipboardControl {

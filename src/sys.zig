@@ -123,12 +123,50 @@ pub fn exitProcess(code: u8) noreturn {
     if (use_libc) std.c._exit(code) else std.os.linux.exit_group(code);
 }
 
+/// Make a named pipe.
+///
+/// On Linux this is `mknodat` with `S_IFIFO`, which is all `mkfifo(3)` is.
+/// With libc -- Darwin always -- it is `mkfifo` itself, declared here
+/// because `std.c` does not: on Darwin it is the libSystem stub for the
+/// kernel's own `mkfifo` system call, so there is nothing to go round.
+pub fn mkfifo(path: [*:0]const u8, mode: posix.mode_t) Error!void {
+    while (true) {
+        const rc = if (use_libc)
+            @extern(*const fn ([*:0]const u8, posix.mode_t) callconv(.c) c_int, .{ .name = "mkfifo" })(path, mode)
+        else
+            std.os.linux.mknodat(std.os.linux.AT.FDCWD, path, std.os.linux.S.IFIFO | mode, 0);
+        switch (posix.errno(rc)) {
+            .SUCCESS => return,
+            .INTR => continue,
+            else => return error.SystemCallFailed,
+        }
+    }
+}
+
+/// Read once, returning 0 at end of file and `error.WouldBlock` when a
+/// non-blocking descriptor has nothing.
+pub fn read(fd: fd_t, buf: []u8) error{ WouldBlock, ReadFailed }!usize {
+    while (true) {
+        const rc = system.read(fd, buf.ptr, buf.len);
+        switch (posix.errno(rc)) {
+            .SUCCESS => return @intCast(rc),
+            .INTR => continue,
+            .AGAIN => return error.WouldBlock,
+            else => return error.ReadFailed,
+        }
+    }
+}
+
 pub fn getuid() posix.uid_t {
     return system.getuid();
 }
 
 pub fn getpid() pid_t {
     return system.getpid();
+}
+
+pub fn getppid() pid_t {
+    return system.getppid();
 }
 
 /// Wait for one child and return its raw wait status.
