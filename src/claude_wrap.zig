@@ -321,11 +321,18 @@ fn resumeToken(arena: Allocator, env: *const std.process.Environ.Map) !?[]const 
 
 /// Reporting `claude --resume <id>` as the session id changes.
 ///
-/// The id arrives from the hook on a FIFO, as `<hook's parent pid> <id>`.
-/// The pid is the check that it came from *this* `claude`: Claude Code runs
-/// a hook as its own direct child, and a `claude` that this one started --
-/// from its Bash tool, say -- inherits the FIFO's path along with the rest
-/// of the environment, and would otherwise report its session as ours.
+/// The id arrives from the hook on a FIFO, as a `program_resume.HookLine`.
+/// The pid in it is the check that it came from *this* `claude`: Claude
+/// Code runs a hook as its own direct child, and a `claude` that this one
+/// started -- from its Bash tool, say -- inherits the FIFO's path along with
+/// the rest of the environment, and would otherwise report its session as
+/// ours.
+///
+/// A session is reported only once its transcript exists. A new one has
+/// none until the first prompt, and the terminal would otherwise be told to
+/// run a `claude --resume` that can only answer "No conversation found".
+/// Until then the record for the session before it -- the one `/clear` left
+/// -- is withdrawn, since that is no longer what the window is showing.
 const Resume = struct {
     gpa: Allocator,
     token: []const u8,
@@ -338,8 +345,8 @@ const Resume = struct {
     /// ignored.
     child: posix.pid_t = 0,
     lines: program_resume.Lines = .{},
-    /// The id waiting for a quiet moment to be reported.
-    pending: ?[]u8 = null,
+    /// The session waiting to be reported.
+    pending: ?Pending = null,
     /// The id last reported, so a hook that fires again for the same session
     /// -- after `/compact` -- does not report it again.
     reported: ?[]u8 = null,
@@ -355,6 +362,24 @@ const Resume = struct {
     /// enough to be imperceptible.
     const quiet_ns: i96 = 30 * std.time.ns_per_ms;
     const max_wait_ns: i96 = 2 * std.time.ns_per_s;
+    /// How often to look for the transcript of a session that has none yet.
+    /// One `access` a second, and only until the first prompt.
+    const transcript_poll_ms: i32 = 1000;
+
+    const Pending = struct {
+        id: []u8,
+        /// The transcript to wait for, or null to report at once -- a hook
+        /// that did not say where it is.
+        transcript: ?[:0]u8,
+        /// Whether it has been looked for and was not there, so that its
+        /// arrival starts the wait for a quiet moment afresh.
+        waited: bool = false,
+
+        fn deinit(p: Pending, gpa: Allocator) void {
+            gpa.free(p.id);
+            if (p.transcript) |t| gpa.free(t);
+        }
+    };
 
     /// Make the FIFO at `<runtime>/claude-wrap-resume-<uid>/<pid>` and open
     /// it for reading. Read-write, not read-only: with a writer of its own
@@ -399,7 +424,7 @@ const Resume = struct {
         _ = posix.system.unlink(r.path.ptr);
         r.gpa.free(r.path);
         r.lines.deinit(r.gpa);
-        if (r.pending) |p| r.gpa.free(p);
+        if (r.pending) |p| p.deinit(r.gpa);
         if (r.reported) |p| r.gpa.free(p);
     }
 
@@ -415,19 +440,31 @@ const Resume = struct {
     }
 
     fn accept(r: *Resume, io: Io, log: *const ccssh.Logger, line: []const u8) void {
-        const sp = std.mem.findScalar(u8, line, ' ') orelse return;
-        const ppid = std.fmt.parseInt(posix.pid_t, line[0..sp], 10) catch return;
-        const id = line[sp + 1 ..];
-        if (ppid != r.child) {
-            log.print("resume: ignoring a hook run by pid {d}, not claude's {d}", .{ ppid, r.child });
+        const hook = program_resume.HookLine.parse(line) orelse return;
+        if (hook.ppid != r.child) {
+            log.print("resume: ignoring a hook run by pid {d}, not claude's {d}", .{ hook.ppid, r.child });
             return;
         }
+        const id = hook.id;
         if (!program_resume.validSessionId(id)) return;
-        if (r.reported) |old| if (std.mem.eql(u8, old, id)) return;
+        if (r.reported) |old| if (std.mem.eql(u8, old, id)) {
+            // Back to the session already reported -- `/resume` of it before
+            // the new one was ever written -- so nothing needs saying.
+            if (r.pending) |p| p.deinit(r.gpa);
+            r.pending = null;
+            return;
+        };
 
         const copy = r.gpa.dupe(u8, id) catch return;
-        if (r.pending) |p| r.gpa.free(p);
-        r.pending = copy;
+        const transcript = if (hook.transcript) |t|
+            r.gpa.dupeSentinel(u8, t, 0) catch {
+                r.gpa.free(copy);
+                return;
+            }
+        else
+            null;
+        if (r.pending) |p| p.deinit(r.gpa);
+        r.pending = .{ .id = copy, .transcript = transcript };
         const now = Io.Clock.awake.now(io).nanoseconds;
         r.quiet_until = now + quiet_ns;
         r.send_by = now + max_wait_ns;
@@ -440,22 +477,54 @@ const Resume = struct {
         r.quiet_until = Io.Clock.awake.now(io).nanoseconds + quiet_ns;
     }
 
-    /// Report the pending id if its moment has come; otherwise say how many
-    /// milliseconds until it will have, or null if nothing is pending.
+    /// Report the pending session if its moment has come; otherwise say how
+    /// many milliseconds until it is worth looking again, or null if nothing
+    /// is pending.
     fn flushIfDue(r: *Resume, io: Io, log: *const ccssh.Logger) ?i32 {
-        const id = r.pending orelse return null;
+        const p = if (r.pending) |*p| p else return null;
         const now = Io.Clock.awake.now(io).nanoseconds;
-        const due = @min(r.quiet_until, r.send_by);
-        if (now < due) return @intCast(@divTrunc(due - now, std.time.ns_per_ms) + 1);
 
+        if (p.transcript) |t| {
+            if (!sys.exists(t.ptr)) {
+                if (!p.waited) log.print("resume: {s} has no transcript yet", .{p.id});
+                p.waited = true;
+                // The record left for the session before this one goes, at
+                // a quiet moment like any other report.
+                if (r.reported != null) {
+                    const due = @min(r.quiet_until, r.send_by);
+                    if (now < due) return msUntil(due, now);
+                    r.send(io, log, .clear);
+                    r.gpa.free(r.reported.?);
+                    r.reported = null;
+                }
+                return transcript_poll_ms;
+            }
+            if (p.waited) {
+                // Written just now, by Claude in the middle of answering the
+                // first prompt: wait for a pause from here.
+                p.waited = false;
+                r.quiet_until = now + quiet_ns;
+                r.send_by = now + max_wait_ns;
+            }
+        }
+
+        const due = @min(r.quiet_until, r.send_by);
+        if (now < due) return msUntil(due, now);
+
+        const id = p.id;
+        if (p.transcript) |t| r.gpa.free(t);
         r.pending = null;
-        if (r.reported) |p| r.gpa.free(p);
+        if (r.reported) |old| r.gpa.free(old);
         r.reported = id;
         r.send(io, log, .{ .run = .{
             .argv = &.{ program_resume.command, "--resume", id },
             .cwd = r.cwd,
         } });
         return null;
+    }
+
+    fn msUntil(due: i96, now: i96) i32 {
+        return @intCast(@divTrunc(due - now, std.time.ns_per_ms) + 1);
     }
 
     /// Withdraw the record, if one was ever made.
@@ -491,16 +560,18 @@ fn runHook(io: Io, gpa: Allocator, env: *const std.process.Environ.Map, log: *co
     const path = env.get(program_resume.fifo_env) orelse return 0;
     const input = ccssh.readAllStdin(io, gpa) catch return 0;
     defer gpa.free(input);
-    const id = (program_resume.sessionIdFromHookInput(gpa, input) catch null) orelse {
+    const hook = (program_resume.parseHookInput(gpa, input) catch null) orelse {
         log.print("hook: no usable session id", .{});
         return 0;
     };
-    defer gpa.free(id);
+    defer hook.deinit(gpa);
 
-    var buf: [256]u8 = undefined;
-    // Below PIPE_BUF, so the write is atomic and cannot interleave with
-    // another hook's.
-    const line = std.fmt.bufPrint(&buf, "{d} {s}\n", .{ sys.getppid(), id }) catch return 0;
+    var buf: [program_resume.Lines.max_line]u8 = undefined;
+    const line = (program_resume.HookLine{
+        .ppid = sys.getppid(),
+        .id = hook.id,
+        .transcript = hook.transcript,
+    }).format(&buf) catch return 0;
     const path_z = gpa.dupeSentinel(u8, path, 0) catch return 0;
     defer gpa.free(path_z);
     // Non-blocking, so that a FIFO with no reader -- a wrapper that has

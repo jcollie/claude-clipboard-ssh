@@ -253,6 +253,13 @@ one. When you end `claude` yourself, it withdraws the report; when the window
 is closed or the terminal quits, it does not, which is the case the report is
 for.
 
+A session is reported only once it has something in it. Claude Code saves
+nothing for a session until its first prompt, and `claude --resume` of one
+it never saved answers "No conversation found", so the wrapper waits for the
+session's transcript to appear before it reports it. A `/clear` withdraws
+the report for the conversation it left behind until the new one has been
+written, so a window restored in between comes back to a plain shell.
+
 Only Claude Code knows the session id, so a `SessionStart` hook passes it to
 the wrapper. The home-manager module registers it (`resumeHook`). Otherwise
 add it to `~/.claude/settings.json` yourself:
@@ -312,7 +319,7 @@ you already have muscle memory for is the one that works.
 | `CLAUDE_CLIPBOARD_SHIM_DIR` | Use this directory for the `xclip` stub. |
 | `CLAUDE_WRAP_DISABLE` | Do not bridge or report for resuming; `exec` `claude` unchanged. |
 | `OSC7577_TOKEN` | Set by a terminal with the Program Resume Protocol. Its presence turns resume reports on; it is removed before `claude` starts. |
-| `CLAUDE_WRAP_RESUME_FIFO` | Set by the wrapper for the `SessionStart` hook: where to send the session id. |
+| `CLAUDE_WRAP_RESUME_FIFO` | Set by the wrapper for the `SessionStart` hook: where to send the session id and transcript path. |
 | `XDG_RUNTIME_DIR` | Where the clipboard cache and dropped files live (resolved via known-folders). |
 | `XDG_STATE_HOME` | Where `claude-wrap.log` and `xclip-shim.log` are appended. |
 
@@ -356,13 +363,14 @@ five seconds is cut off, keeping whatever has already arrived.
 For OSC 7577 the wrapper makes a FIFO at
 `$XDG_RUNTIME_DIR/claude-wrap-resume-<uid>/<pid>` and names it in the
 environment it gives `claude`. The `SessionStart` hook — the same binary, run
-as `claude-wrap --session-start-hook` — writes its parent's pid and the
-session id there. Claude Code runs hooks as its own direct children, so a
+as `claude-wrap --session-start-hook` — writes its parent's pid, the
+session id and the path of the session's transcript there. Claude Code runs hooks as its own direct children, so a
 pid that is not the `claude` the wrapper started means the hook belongs to
 some other `claude`, one launched from inside this session, and the wrapper
 ignores it. A report waits until Claude has written nothing for 30 ms, or two
 seconds at most, so that it does not land in the middle of an escape sequence
-Claude is partway through sending.
+Claude is partway through sending. A session with no transcript yet is
+looked for again once a second until it has one.
 
 ## Development
 

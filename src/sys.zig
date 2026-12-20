@@ -143,6 +143,23 @@ pub fn mkfifo(path: [*:0]const u8, mode: posix.mode_t) Error!void {
     }
 }
 
+/// Whether `path` names something that exists, following symbolic links.
+/// Anything that stops the answer being yes -- a missing directory, a
+/// permission refused -- is a no.
+pub fn exists(path: [*:0]const u8) bool {
+    while (true) {
+        const rc = if (use_libc)
+            std.c.access(path, posix.F_OK)
+        else
+            std.os.linux.faccessat(std.os.linux.AT.FDCWD, path, posix.F_OK, 0);
+        switch (posix.errno(rc)) {
+            .SUCCESS => return true,
+            .INTR => continue,
+            else => return false,
+        }
+    }
+}
+
 /// Read once, returning 0 at end of file and `error.WouldBlock` when a
 /// non-blocking descriptor has nothing.
 pub fn read(fd: fd_t, buf: []u8) error{ WouldBlock, ReadFailed }!usize {

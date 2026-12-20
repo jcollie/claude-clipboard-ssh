@@ -22,6 +22,11 @@
 //! `/resume`, so a `SessionStart` hook reports it: the hook is this program
 //! again, run as `claude-wrap --session-start-hook`, and it writes the id to a
 //! FIFO the wrapper is polling. The token never reaches `claude` or the hook.
+//!
+//! A session starts before it exists: Claude Code writes no transcript until
+//! the first prompt, and `claude --resume` of a session that has none answers
+//! "No conversation found". So the hook passes the transcript's path along
+//! with the id, and the wrapper reports nothing until that file is there.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -185,13 +190,28 @@ fn hasControl(s: []const u8) bool {
     return false;
 }
 
-/// The session id out of the JSON a `SessionStart` hook is given on stdin,
-/// or null if it has none or one that `validSessionId` refuses.
+/// What the wrapper needs from a `SessionStart` hook's input.
+pub const HookInput = struct {
+    id: []u8,
+    /// Where the session's transcript will be, once there is anything in
+    /// it. Null if the hook was not told, or was told something that is not
+    /// an absolute path fit to put on one line.
+    transcript: ?[]u8,
+
+    pub fn deinit(h: HookInput, gpa: Allocator) void {
+        gpa.free(h.id);
+        if (h.transcript) |t| gpa.free(t);
+    }
+};
+
+/// The session id and transcript path out of the JSON a `SessionStart` hook
+/// is given on stdin, or null if it has no id or one that `validSessionId`
+/// refuses.
 ///
 /// Caller owns the returned memory.
-pub fn sessionIdFromHookInput(gpa: Allocator, input: []const u8) !?[]u8 {
+pub fn parseHookInput(gpa: Allocator, input: []const u8) !?HookInput {
     const parsed = std.json.parseFromSlice(
-        struct { session_id: ?[]const u8 = null },
+        struct { session_id: ?[]const u8 = null, transcript_path: ?[]const u8 = null },
         gpa,
         input,
         .{ .ignore_unknown_fields = true },
@@ -199,8 +219,56 @@ pub fn sessionIdFromHookInput(gpa: Allocator, input: []const u8) !?[]u8 {
     defer parsed.deinit();
     const id = parsed.value.session_id orelse return null;
     if (!validSessionId(id)) return null;
-    return try gpa.dupe(u8, id);
+    const id_copy = try gpa.dupe(u8, id);
+    errdefer gpa.free(id_copy);
+    const transcript: ?[]u8 = if (parsed.value.transcript_path) |t|
+        (if (validTranscriptPath(t)) try gpa.dupe(u8, t) else null)
+    else
+        null;
+    return .{ .id = id_copy, .transcript = transcript };
 }
+
+/// Absolute, free of control characters -- a newline would end the line on
+/// the FIFO early -- and short enough that a whole line fits `Lines`.
+fn validTranscriptPath(t: []const u8) bool {
+    if (t.len == 0 or t[0] != '/') return false;
+    if (t.len > max_path_len) return false;
+    return !hasControl(t);
+}
+
+/// Room for a pid, a session id and two spaces as well, inside `Lines.max_line`.
+const max_path_len = Lines.max_line - 160;
+
+/// One line on the FIFO, from the hook to the wrapper: the pid of the
+/// process that ran the hook, which must be the wrapper's `claude`, then the
+/// session id, then the transcript path if the hook knew it. The path goes
+/// last, and is everything after the second space, so a space in it is
+/// harmless.
+pub const HookLine = struct {
+    ppid: i32,
+    id: []const u8,
+    transcript: ?[]const u8 = null,
+
+    /// Fits in `Lines.max_line`, which is below `PIPE_BUF`, so one `write`
+    /// of it is atomic and cannot interleave with another hook's.
+    pub fn format(l: HookLine, buf: *[Lines.max_line]u8) error{NoSpaceLeft}![]const u8 {
+        return if (l.transcript) |t|
+            std.fmt.bufPrint(buf, "{d} {s} {s}\n", .{ l.ppid, l.id, t })
+        else
+            std.fmt.bufPrint(buf, "{d} {s}\n", .{ l.ppid, l.id });
+    }
+
+    /// A line as `Lines.next` hands it out, without its newline. Null if it
+    /// is not one; the id is not checked here.
+    pub fn parse(line: []const u8) ?HookLine {
+        const sp = std.mem.findScalar(u8, line, ' ') orelse return null;
+        const ppid = std.fmt.parseInt(i32, line[0..sp], 10) catch return null;
+        const rest = line[sp + 1 ..];
+        const sp2 = std.mem.findScalar(u8, rest, ' ') orelse return .{ .ppid = ppid, .id = rest };
+        const t = rest[sp2 + 1 ..];
+        return .{ .ppid = ppid, .id = rest[0..sp2], .transcript = if (t.len == 0) null else t };
+    }
+};
 
 /// Newline-terminated lines out of a byte stream that arrives in arbitrary
 /// pieces -- what the wrapper reads from the FIFO.
@@ -209,9 +277,10 @@ pub const Lines = struct {
     /// How far `next` has consumed.
     pos: usize = 0,
 
-    /// Anything longer than this without a newline is not a session id, and
-    /// is thrown away rather than buffered without limit.
-    pub const max_line = 256;
+    /// Anything longer than this without a newline is not a line the hook
+    /// wrote, and is thrown away rather than buffered without limit. Below
+    /// `PIPE_BUF`, which is 512 at the least.
+    pub const max_line = 512;
 
     pub fn deinit(l: *Lines, gpa: Allocator) void {
         l.buf.deinit(gpa);
@@ -340,18 +409,60 @@ test "tokens and session ids" {
     try testing.expect(!validSessionId("a\n"));
 }
 
-test "the session id comes out of the hook's JSON" {
+test "the session id and transcript come out of the hook's JSON" {
     const gpa = testing.allocator;
-    const id = (try sessionIdFromHookInput(gpa,
-        \\{"session_id":"6f1c2d3e-4a5b-4c6d-8e7f-9a0b1c2d3e4f","transcript_path":"/x","cwd":"/y","hook_event_name":"SessionStart","source":"startup"}
+    const h = (try parseHookInput(gpa,
+        \\{"session_id":"6f1c2d3e-4a5b-4c6d-8e7f-9a0b1c2d3e4f","transcript_path":"/x y/z.jsonl","cwd":"/y","hook_event_name":"SessionStart","source":"startup"}
     )).?;
-    defer gpa.free(id);
-    try testing.expectEqualStrings("6f1c2d3e-4a5b-4c6d-8e7f-9a0b1c2d3e4f", id);
+    defer h.deinit(gpa);
+    try testing.expectEqualStrings("6f1c2d3e-4a5b-4c6d-8e7f-9a0b1c2d3e4f", h.id);
+    try testing.expectEqualStrings("/x y/z.jsonl", h.transcript.?);
 
-    try testing.expect(try sessionIdFromHookInput(gpa, "{}") == null);
-    try testing.expect(try sessionIdFromHookInput(gpa, "not json") == null);
-    try testing.expect(try sessionIdFromHookInput(gpa, "{\"session_id\":\"--evil\"}") == null);
-    try testing.expect(try sessionIdFromHookInput(gpa, "{\"session_id\":5}") == null);
+    try testing.expect(try parseHookInput(gpa, "{}") == null);
+    try testing.expect(try parseHookInput(gpa, "not json") == null);
+    try testing.expect(try parseHookInput(gpa, "{\"session_id\":\"--evil\"}") == null);
+    try testing.expect(try parseHookInput(gpa, "{\"session_id\":5}") == null);
+}
+
+test "a transcript path that is not fit to pass on is left out" {
+    const gpa = testing.allocator;
+    for ([_][]const u8{
+        \\{"session_id":"abc"}
+        ,
+        \\{"session_id":"abc","transcript_path":"relative.jsonl"}
+        ,
+        \\{"session_id":"abc","transcript_path":"/a\nb.jsonl"}
+        ,
+        \\{"session_id":"abc","transcript_path":""}
+    }) |input| {
+        const h = (try parseHookInput(gpa, input)).?;
+        defer h.deinit(gpa);
+        try testing.expectEqualStrings("abc", h.id);
+        try testing.expect(h.transcript == null);
+    }
+}
+
+test "hook lines round-trip, with and without a transcript" {
+    var buf: [Lines.max_line]u8 = undefined;
+    const with = try (HookLine{ .ppid = 42, .id = "abc", .transcript = "/a b/c.jsonl" }).format(&buf);
+    try testing.expectEqualStrings("42 abc /a b/c.jsonl\n", with);
+    const a = HookLine.parse(with[0 .. with.len - 1]).?;
+    try testing.expectEqual(42, a.ppid);
+    try testing.expectEqualStrings("abc", a.id);
+    try testing.expectEqualStrings("/a b/c.jsonl", a.transcript.?);
+
+    const without = try (HookLine{ .ppid = 7, .id = "abc" }).format(&buf);
+    const b = HookLine.parse(without[0 .. without.len - 1]).?;
+    try testing.expectEqual(7, b.ppid);
+    try testing.expectEqualStrings("abc", b.id);
+    try testing.expect(b.transcript == null);
+
+    try testing.expect(HookLine.parse("abc") == null);
+    try testing.expect(HookLine.parse("x abc") == null);
+
+    // The longest path the hook will pass still makes a line.
+    const long = "/" ++ @as([max_path_len - 1]u8, @splat('p'));
+    _ = try (HookLine{ .ppid = std.math.minInt(i32), .id = &@as([128]u8, @splat('i')), .transcript = long }).format(&buf);
 }
 
 test "lines are reassembled across reads and overlong ones discarded" {
